@@ -17,5 +17,99 @@ $('simulate').onclick=()=>{if(!plan||timer||position>=plan.rows.length)return;co
 $('download').onclick=()=>{if(!plan)return;const csv='date,estimated_liters,estimated_minutes,end_moisture_percent,below_threshold\n'+plan.rows.map(r=>[r.date,r.liters.toFixed(2),r.minutes.toFixed(2),r.moisture.toFixed(2),r.stress].join(',')).join('\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));const a=document.createElement('a');a.href=url;a.download='aquaroot-simulated-schedule.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 const benchmarkProfile={soil:'Loam',crop:'Tomato',stage:'mid',area:1000,depth:40,flow:50,budget:10000,eff:90,moisture:22,multiplier:1};
 $('benchmark').onclick=()=>{$('bench').innerHTML=`<div class="tablewrap"><table><thead><tr><th>Synthetic case</th><th>A liters</th><th>B liters</th><th>A stress days</th><th>B stress days</th></tr></thead><tbody>${cases().map(c=>{const a=simulate(benchmarkProfile,c.weather,'baseline',c.factor),b=simulate(benchmarkProfile,c.weather,'adaptive',c.factor);return `<tr><td>${c.name}</td><td>${f(a.total)}</td><td>${f(b.total)}</td><td>${a.stress}</td><td>${b.stress}</td></tr>`;}).join('')}</tbody></table></div><p class="muted">Fixed 1,000 m² tomato field; identical scenario inputs. No real-world savings claimed.</p>`;};
-$('flagrun').onclick=async()=>{const key=$('flagkey').value.trim();if(!key||key.startsWith('ser.')){$('flagstatus').textContent='Enter a client environment ID only, never a server key.';return;}$('flagrun').disabled=true;$('flagstatus').textContent='Connecting to Flagsmith…';try{const mod=await import('https://esm.sh/@flagsmith/flagsmith@12.4.0');const flagsmith=mod.default;const identity='aquaroot-synthetic-'+crypto.randomUUID();await flagsmith.init({environmentID:key,identity,enableEvents:true,cacheFlags:false});const flag=await flagsmith.getExperimentFlag('irrigation_strategy');const mode=flag?.value??flag?.stateValue;const enrolled=flag?.experiment?.inExperiment??flag?.experiment?.in_experiment??Boolean(flag?.variant);if(!flag?.enabled||!enrolled||!['baseline','adaptive'].includes(mode)){await flagsmith.flushEvents();throw Error('No enrolled baseline/adaptive experiment flag. Check experiment setup and SDK response.');}const list=cases();const c=list[Math.floor(Math.random()*list.length)];const r=simulate(benchmarkProfile,c.weather,mode,c.factor);if(r.stress===0&&r.total<=35000)flagsmith.trackEvent('irrigation_plan_success',{identifier:identity,value:1,metadata:{synthetic:true,scenario:c.name}});await flagsmith.flushEvents();$('flagstatus').textContent=`Synthetic test: ${mode}, ${c.name}, ${f(r.total)} L, ${r.stress} stress days. Events flushed; verify delivery in warehouse.`;}catch(e){$('flagstatus').textContent=`Flagsmith test not verified: ${e.message}`;}finally{$('flagrun').disabled=false;}};
+// Reuse one SDK client. Each explicit synthetic test gets a fresh identity.
+let experimentClient = null;
+let experimentEnvironment = null;
+let experimentRunning = false;
+
+async function connectExperiment(environmentID) {
+  if (experimentClient) {
+    if (environmentID !== experimentEnvironment) {
+      throw Error('Reload the page before changing the Flagsmith environment.');
+    }
+    return experimentClient;
+  }
+  const {createFlagsmithInstance} = await import('https://esm.sh/@flagsmith/flagsmith@12.5.0');
+  const client = createFlagsmithInstance();
+  try {
+    await client.init({environmentID, enableEvents:true, cacheFlags:false});
+  } catch (error) {
+    await client.close(0);
+    throw error;
+  }
+  experimentClient = client;
+  experimentEnvironment = environmentID;
+  return client;
+}
+
+$('flagrun').onclick = async () => {
+  if (experimentRunning) return;
+  const key = $('flagkey').value.trim();
+  if (!key || key.startsWith('ser.')) {
+    $('flagstatus').textContent = 'Enter the client environment ID, never a server/admin key.';
+    return;
+  }
+  experimentRunning = true;
+  $('flagrun').disabled = true;
+  $('flagstatus').textContent = 'Checking the experiment and evaluating one synthetic case...';
+  try {
+    const client = await connectExperiment(key);
+    const identity = 'aquaroot-synthetic-' + crypto.randomUUID();
+    // identify() refreshes the flags for this test; reinitialising a singleton is unnecessary.
+    await client.identify(identity);
+    if (client.loadingState?.source !== 'SERVER' || !client.eventsEnabled) {
+      throw Error('A fresh server assignment with events enabled could not be verified. No outcome events were recorded.');
+    }
+    const flag = client.getAllFlags().irrigation_strategy;
+    const mode = flag?.value;
+    if (!flag?.enabled || flag.experiment?.inExperiment !== true ||
+        !Number.isFinite(flag.experiment.id) ||
+        typeof flag.variant !== 'string' || !flag.variant.trim() ||
+        !['baseline','adaptive'].includes(mode)) {
+      throw Error('No active enrolled baseline/adaptive variation. Check the environment, running experiment and variant keys.');
+    }
+    if (client.getContext().identity?.identifier !== identity) {
+      throw Error('The test identity was not applied. No outcome events were recorded.');
+    }
+    // The SDK records $flag_exposure for this exact identified test.
+    client.getExperimentFlag('irrigation_strategy');
+    const list = cases();
+    const c = list[Math.floor(Math.random() * list.length)];
+    const result = simulate(benchmarkProfile, c.weather, mode, c.factor);
+
+    // Preserve the existing experiment rule. Do not turn a failed plan into a conversion.
+    const success = result.stress === 0 && result.total <= 35000;
+    const metadata = {
+      synthetic:true, scenario:c.name, strategy:mode,
+      experiment_id:flag.experiment.id, instrumentation_version:2
+    };
+    const event = (name, value) => client.trackEvent(name, {identifier:identity, value, metadata});
+
+    // Record objective outcomes for every evaluated plan, including failed plans.
+    // These numeric events require Mean metrics, not Occurrence success metrics.
+    event('irrigation_water_liters', result.total);
+    event('irrigation_stress_days', result.stress);
+    event('irrigation_plan_evaluated', success ? 1 : 0);
+    if (success) event('irrigation_plan_success', 1);
+
+    await client.flushEvents();
+    const failures = [
+      ...(result.total > 35000 ? ['water exceeds the 35,000 L experiment limit'] : []),
+      ...(result.stress > 0 ? ['one or more days fall below the moisture threshold'] : [])
+    ];
+    $('flagstatus').textContent =
+      'Synthetic test: ' + mode + ' / ' + c.name + '. ' +
+      f(result.total) + ' L; ' + result.stress + ' below-threshold days. ' +
+      'Original success rule: ' + (success ? 'PASS.' : 'FAIL (' + failures.join('; ') + ').') + ' ' +
+      'Outcome events queued: water, stress days, evaluated (value ' + (success ? 1 : 0) + '). ' +
+      'irrigation_plan_success: ' + (success ? 'queued.' : 'not sent because the rule was not met.') + ' ' +
+      'Flush requested; confirm warehouse receipt separately. Identity: ' + identity;
+  } catch (error) {
+    $('flagstatus').textContent = 'Test not completed: ' + (error instanceof Error ? error.message : String(error));
+  } finally {
+    experimentRunning = false;
+    $('flagrun').disabled = false;
+  }
+};
 for(const id of ['crop','stage','soil','area','depth','flow','budget','eff','source','moisture','samples','rain'])$(id).addEventListener('input',invalidate);sensor();showWeather();$('plan').click();
+
